@@ -56,6 +56,7 @@ public class PaymentServiceImpl implements PaymentService {
                 .amount(order.getAmount())
                 .status(PaymentStatus.CREATED)
                 .method(request.method())
+                .idempotencyKey(UUID.randomUUID().toString())
                 .methodDetails(request.methodDetails())
                 .build();
         payment = paymentRepository.save(payment);
@@ -65,6 +66,7 @@ public class PaymentServiceImpl implements PaymentService {
                 order.getAmount(), request.method(),
                 request.methodDetails());
 
+        paymentTransitionService.apply(payment, PaymentEvent.AUTHORIZE_ATTEMPT);
         PaymentResult result = paymentGatewayRouter.initiate(paymentRequest);
 
         switch (result) {
@@ -76,12 +78,15 @@ public class PaymentServiceImpl implements PaymentService {
                 payment.setErrorDescription(failure.errorDescription());
             }
             case PaymentResult.Success success -> {
-
+                log.warn("Invalid State");
+                return null;
             }
         }
 
         payment = paymentRepository.save(payment);
         orderRepository.save(order);
+
+        // TODO: send an outbox (kafka event)
 
         return paymentMapper.toResponse(payment);
     }
@@ -132,6 +137,49 @@ public class PaymentServiceImpl implements PaymentService {
 //        payment = paymentRepository.save(payment);
 //
 //        return paymentMapper.toResponse(payment);
+    }
+
+    @Override
+    @Transactional
+    public void resolveAuthorization(UUID paymentId, boolean approved, String bankRef, String errorCode, String errorDescription) {
+        Payment payment = paymentRepository.findById(paymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Payment", paymentId));
+
+        if(payment.getStatus() != PaymentStatus.AUTHORIZING) {
+            log.warn("Payment is not in Authorizing state, paymentId: {}, status: {}", paymentId, payment.getStatus());
+            return;
+        }
+
+        OrderRecord orderRecord = payment.getOrder();
+
+        if(approved) {
+            paymentTransitionService.apply(payment, PaymentEvent.AUTHORIZE_SUCCESS);
+            payment.setBankReference(bankRef);
+            payment.setAuthorizedAt(LocalDateTime.now());
+
+            // Auto-capture
+            paymentTransitionService.apply(payment, PaymentEvent.CAPTURE_REQUEST);
+            PaymentResult captureResult = paymentGatewayRouter.capture(payment.getMethod(), paymentId);
+
+            if(captureResult instanceof PaymentResult.Success captureSuccess) {
+                paymentTransitionService.apply(payment, PaymentEvent.CAPTURE_SUCCESS);
+                payment.setCapturedAt(LocalDateTime.now());
+                orderRecord.setOrderStatus(OrderStatus.PAID);
+                log.info("Payment captured, paymentID: {}", paymentId);
+            } else if(captureResult instanceof PaymentResult.Failure captureFailure) {
+                paymentTransitionService.apply(payment, PaymentEvent.CAPTURE_FAILURE);
+                payment.setErrorCode(captureFailure.errorCode());
+                payment.setErrorDescription(captureFailure.errorDescription());
+                log.warn("Payment capture failed, paymentID: {}, errorCode: {}, errorDescription: {}", paymentId, captureFailure.errorCode(), captureFailure.errorDescription());
+            }
+        } else {
+            paymentTransitionService.apply(payment, PaymentEvent.AUTHORIZE_FAILURE);
+            payment.setErrorCode(errorCode);
+            payment.setErrorDescription(errorDescription);
+            log.warn("Payment authorization failed, paymentID: {}, errorCode: {}, errorDescription: {}", paymentId, errorCode, errorDescription);
+        }
+        paymentRepository.save(payment);
+        orderRepository.save(orderRecord);
     }
 }
 

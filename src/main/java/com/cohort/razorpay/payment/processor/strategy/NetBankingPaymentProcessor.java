@@ -4,13 +4,15 @@ import com.cohort.razorpay.common.util.RandomizerUtil;
 import com.cohort.razorpay.payment.processor.PaymentProcessor;
 import com.cohort.razorpay.payment.processor.dto.PaymentProcessorRequest;
 import com.cohort.razorpay.payment.processor.dto.PaymentProcessorResponse;
+import org.springframework.stereotype.Component;
 
+@Component
 public class NetBankingPaymentProcessor implements PaymentProcessor {
 
     @Override
     public PaymentProcessorResponse charge(PaymentProcessorRequest request) {
         final String BANK_CODE_FAIL = "BANK_CODE_FAIL";
-        String bankCode = request.methodDetails().get("BANK_CODE").toString();
+        String bankCode = request.methodDetails().get("bank").toString();
 
         if(BANK_CODE_FAIL.equals(bankCode))
             return new PaymentProcessorResponse.Failure("BANK_REJECTED",
